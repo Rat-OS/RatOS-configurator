@@ -6,7 +6,7 @@
 	"name": "SB2240 v1.0 STM32",
 	"manufacturer": "BIGTREETECH",
 	"id": "btt-sb-2240-10-stm",
-	"firmwareBinaryName": "firmware-bbtt-sb-2240-10-stm.bin",
+	"firmwareBinaryName": "firmware-btt-sb-2240-10-stm.bin",
 	"compileScript": "compile.sh",
 	"flashScript": "flash.sh",
 	"documentationLink": "https://os.ratrig.com/docs/boards/btt/sb2240-10",

@@ -16,8 +16,8 @@ then
     mkdir /home/pi/printer_data/config/firmware_binaries
     chown pi:pi /home/pi/printer_data/config/firmware_binaries
 fi
-cp -f /home/pi/klipper/out/klipper.bin /home/pi/printer_data/config/firmware_binaries/firmware-btt-14.bin
-chown pi:pi /home/pi/printer_data/config/firmware_binaries/firmware-btt-14.bin
+cp -f /home/pi/klipper/out/klipper.bin /home/pi/printer_data/config/firmware_binaries/firmware-btt-skr-14.bin
+chown pi:pi /home/pi/printer_data/config/firmware_binaries/firmware-btt-skr-14.bin
 
 # Reset ownership
 chown pi:pi -R /home/pi/klipper
