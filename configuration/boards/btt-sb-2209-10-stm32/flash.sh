@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-MCU=/dev/btt-sb2209-10-stm
+MCU=/dev/btt-sb-2209-10-stm
 if [ "$EUID" -ne 0 ]
   then echo "ERROR: Please run as root"
   exit

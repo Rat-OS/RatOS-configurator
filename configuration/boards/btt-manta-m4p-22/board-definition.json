@@ -24,7 +24,7 @@
 			"diag_pin": "PC0",
 			"endstop_pin": "PC0",
 			"spi_software_mosi_pin": "PA7",
-			"spi_software_miso_pin": "spi1",
+			"spi_software_miso_pin": "PA6",
 			"spi_software_sclk_pin": "PA5"
 		},
 		"MOTOR1": {

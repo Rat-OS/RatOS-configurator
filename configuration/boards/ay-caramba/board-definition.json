@@ -4,7 +4,7 @@
 	"name": "Caramba",
 	"manufacturer": "Ay",
 	"id": "ay-caramba",
-	"firmwareBinaryName": "firmware-caramba.bin",
+	"firmwareBinaryName": "firmware-ay-caramba.bin",
 	"compileScript": "compile.sh",
 	"flashScript": "flash.sh",
 	"documentationLink": "https://os.ratrig.com/docs/toolboards/documentation-pending",
