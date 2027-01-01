@@ -32,6 +32,8 @@ CEILING = 60                 # mm3/s, when END_FLOW is not given
 # shortcut: margins come from eight recordings on one toolhead (noise up to 3.4x the background, skips from 6.4x)
 OVER_NOISE = 3               # a skip is 3 times the noise learned in the first turns
 MIN_THRESHOLD = 4            # times the background, even on a very quiet machine
+SETTLE_TURNS = (2, 4)        # least and most turns at START_FLOW while the heater catches up with fan and plastic
+SETTLED = 0.5                # degrees from the target, for four readings in a row (about 3 s)
 MARGINS = (10, 15, 20)
 SUGGESTED = 15
 
@@ -164,14 +166,34 @@ class Test:
                   for n in range(1, SEGMENTS + 1)]
         return "\n".join(lines)
 
-    def ramp(self):
-        step = TURN / SEGMENTS
+    def spiral(self, n, flow):
+        """Segment n after the foundation, climbing one line height per turn."""
+        return "G1 %s Z%.4f E%.5f F%.0f" % (self.point(n), self.base + self.height * (1 + n / SEGMENTS),
+                                            TURN / SEGMENTS * self.section / self.filament, flow / self.section * 60)
+
+    def ramp(self, first=0):
         n, flow = 0, self.start
         while flow < self.end:
             n += 1
-            yield "G1 %s Z%.4f E%.5f F%.0f" % (self.point(n), self.base + self.height * (1 + n / SEGMENTS),
-                                               step * self.section / self.filament, flow / self.section * 60)
-            flow = self.start + n * step * self.section * RISE
+            yield self.spiral(first + n, flow)
+            flow = self.start + n * TURN / SEGMENTS * self.section * RISE
+
+
+def settle(k, test, target):
+    """Turns at constant flow until the temperature is back on target. Returns the segments printed."""
+    n, readings = 0, []
+    while n < SETTLE_TURNS[1] * SEGMENTS:
+        if k.printing():
+            raise RuntimeError("a print was started during the test")
+        # just below START_FLOW, so that the analysis leaves these turns out
+        k.gcode("\n".join(test.spiral(n + i, 0.93 * test.start) for i in range(1, 26)))
+        n += 25
+        readings.append(k.call("objects/query", objects={"extruder": ["temperature"]})["status"]["extruder"]["temperature"])
+        if n >= SETTLE_TURNS[0] * SEGMENTS and all(abs(t - target) <= SETTLED for t in readings[-4:]):
+            break
+    else:
+        k.say("WARNING: the extruder is at %.1f °C instead of %d, the result may be off. Consider a PID calibration at this temperature." % (readings[-1], target))
+    return n
 
 
 def turns(moves, lowest, filament, volume):
@@ -225,50 +247,61 @@ def graph(path, moves, temp, threshold, skips, rows, filament, name, target):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    ink, muted, blue, accent = "#0b0b0b", "#52514e", "#2a78d6", "#eb6834"
-    t0, last = rows[0][0][0], rows[-1][0][-1]
-    top = max(2.5 * threshold, 1.1 * max(v.max() for _, v in rows))
-    fig, (ax, low) = plt.subplots(2, 1, figsize=(17, 9), sharex=True, facecolor="#fcfcfb",
-                                  gridspec_kw={"height_ratios": [4, 1], "hspace": 0.1})
-    times = np.concatenate([t for t, _ in rows])
-    flows = np.floor(moves[np.searchsorted(moves[:, 0], times, side="right") - 1, 2] * filament + 1e-6)
-    for f in np.unique(flows):
-        a, b = times[flows == f][[0, -1]] - t0
-        ax.axvspan(a, b, color="#cde2fb" if f % 2 else "#eaf3fe", lw=0, zorder=0)
-        if b - a > (last - t0) / 60:
-            ax.text((a + b) / 2, top * 1.2, "%d" % f, ha="center", va="center", weight="bold", color=ink)
-    ax.text(0, top * 1.27, "flow, mm³/s", fontsize=9, color=muted, va="center")
+    from matplotlib.ticker import MultipleLocator
+    ink, muted, blue, red, green = "#0b0b0b", "#52514e", "#2a78d6", "#d8432b", "#1b8a4b"
+
+    def flow(t):
+        return np.interp(t, moves[:, 0], moves[:, 2] * filament)
+    left, right = flow(rows[0][0][0]), flow(rows[-1][0][-1])
+    wide = right - left
+    top = 1.45 * max(2 * threshold, max(v.max() for _, v in rows))
+    fig, (ax, low) = plt.subplots(2, 1, figsize=(14, 8), sharex=True, facecolor="#fcfcfb",
+                                  gridspec_kw={"height_ratios": [4, 1], "hspace": 0.08})
+    for a in (ax, low):
+        for f in range(int(left), int(right) + 1):
+            a.axvspan(f, f + 1, color="#cde2fb" if f % 2 else "#eaf3fe", lw=0, zorder=0)
     for t, v in rows:
-        ax.plot(t - t0, v, color=blue, lw=0.9, zorder=3)
-    ax.axhline(threshold, color=muted, lw=1, ls=(0, (5, 4)), zorder=2)
-    ax.text((last - t0) * 0.005, threshold + top * 0.02, "learned threshold %.1f" % threshold, fontsize=10, color=muted)
+        ax.plot(flow(t), v, color=blue, lw=1, zorder=3)
+    ax.axhline(threshold, color=muted, lw=1.2, ls=(0, (5, 4)), zorder=2)
+    ax.text(left + wide * 0.006, threshold + top * 0.012, "skip threshold", fontsize=11, color=muted)
     if skips:
-        t, f = skips[0][0] - t0, skips[0][1]
+        first = skips[0][1]
+        best = first * (1 - SUGGESTED / 100)
         for a in (ax, low):
-            a.axvline(t, color=accent, lw=2, zorder=1)
-        ax.plot([s[0] - t0 for s in skips], [top * 1.1] * len(skips), ls="", marker="v", ms=8, color=ink, zorder=5)
-        box = "First skip: %.1f mm³/s\n\n" % f + "\n".join(
-            "%d%% margin: %.1f mm³/s%s" % (m, f * (1 - m / 100), "  (suggested)" if m == SUGGESTED else "") for m in MARGINS)
-        ax.text(t - (last - t0) * 0.012, top * 0.97, box, ha="right", va="top", fontsize=13, weight="bold", color=ink, zorder=6,
-                bbox={"facecolor": "#fcfcfb", "edgecolor": accent, "lw": 2, "boxstyle": "round,pad=0.6"})
+            a.axvline(first, color=red, lw=2, zorder=1)
+            a.axvline(best, ymax=0.65 if a is ax else 1, color=green, lw=2, ls=(0, (5, 3)), zorder=1)
+        ax.plot([f for _, f in skips], [top * 0.74] * len(skips), ls="", marker="v", ms=9, color=ink, zorder=5)
+        # the result goes on the emptier side of the first skip
+        side = -1 if first - left > wide / 2 else 1
+        ax.text(first + side * wide * 0.012, top * 0.96, "First skip: %.1f mm³/s" % first, ha="right" if side < 0 else "left",
+                va="top", fontsize=15, weight="bold", color=red, zorder=6)
+        lines = "\n".join("%d%% margin: %.1f mm³/s%s" % (m, first * (1 - m / 100), "  (suggested)" if m == SUGGESTED else "")
+                          for m in MARGINS)
+        ax.text(first + side * wide * 0.02, top * 0.87, lines, ha="right" if side < 0 else "left", va="top", fontsize=12.5, color=ink,
+                linespacing=1.5, zorder=6, bbox={"facecolor": "#fcfcfb", "edgecolor": green, "lw": 1.5, "boxstyle": "round,pad=0.5"})
+        if best > left:
+            ax.text(best - wide * 0.006, threshold + top * 0.04, "suggested\n%.1f" % best, ha="right", fontsize=11.5,
+                    weight="bold", color=green, zorder=6)
     else:
-        ax.text((last - t0) / 2, top * 0.8, "No skip detected", ha="center", fontsize=15, weight="bold", color=ink)
-    ax.set(ylim=(0, top * 1.32), xlim=(0, last - t0), ylabel="vibration (times the background)")
-    ax.set_title("Max flow test" + (" - " + name if name else ""), loc="left", fontsize=16, weight="bold", color=ink)
+        ax.text((left + right) / 2, top * 0.8, "No skip detected", ha="center", fontsize=16, weight="bold", color=ink)
+    ax.set(ylim=(0, top), xlim=(left, right))
+    ax.set_ylabel("vibration, times the background", fontsize=11, color=muted)
+    ax.set_title("Max flow test" + (" - " + name if name else "") + " - %d °C" % target, loc="left", fontsize=18, weight="bold",
+                 color=ink, pad=12)
     if len(temp):
-        k = (temp[:, 0] >= t0) & (temp[:, 0] <= last)
-        low.plot(temp[k, 0] - t0, temp[k, 1], color=blue, lw=2)
+        k = (temp[:, 0] >= rows[0][0][0]) & (temp[:, 0] <= rows[-1][0][-1])
+        low.plot(flow(temp[k, 0]), temp[k, 1], color=blue, lw=2, zorder=3)
         if k.any():
             low.set_ylim(min(temp[k, 1].min(), target) - 2, max(temp[k, 1].max(), target) + 2)
-    low.axhline(target, color=muted, lw=1, ls=(0, (5, 4)))
-    low.text((last - t0) * 0.005, target, "target %d °C" % target, fontsize=10, color=muted, va="bottom")
-    low.set(xlabel="seconds since the start of the ramp", ylabel="extruder, °C")
+    low.axhline(target, color=muted, lw=1.2, ls=(0, (5, 4)), zorder=2)
+    low.set_ylabel("extruder, °C", fontsize=11, color=muted)
+    low.set_xlabel("flow, mm³/s", fontsize=13, weight="bold", color=ink)
+    low.xaxis.set_major_locator(MultipleLocator(1 if wide < 30 else 2))
     for a in (ax, low):
-        a.set_facecolor("#fcfcfb")
-        a.grid(axis="y", color="#e1e0d9", lw=0.8)
-        a.tick_params(length=0, colors=muted)
-        for side in ("top", "right", "left"):
-            a.spines[side].set_visible(False)
+        a.tick_params(length=0, colors=muted, labelsize=11)
+        for spine in ("top", "right", "left"):
+            a.spines[spine].set_visible(False)
+    low.tick_params(axis="x", colors=ink, labelsize=12)
     fig.savefig(path, dpi=100, bbox_inches="tight")
 
 
@@ -310,6 +343,7 @@ def run(args):
             check(k, test, recorder)
             return
         k.say("Max flow test: %d °C, from %.0f mm³/s up. Keep the bed empty." % (args.extruder, test.start))
+        k.say("Avoid any other vibration: do not touch the printer and make sure the spool turns freely, a bump can be read as a skip.")
         started = False
         try:
             k.gcode(test.begin(args.extruder, args.bed))
@@ -320,7 +354,7 @@ def run(args):
             if k.printing():
                 raise RuntimeError("a print was started during the test")
             k.gcode(test.foundation())
-            moves = list(test.ramp())
+            moves = list(test.ramp(settle(k, test, args.extruder)))
             volume = TURN * test.section
             for n in range(0, len(moves), 24):           # 30 mm at a time, Klipper buffers about one second
                 if k.printing():
