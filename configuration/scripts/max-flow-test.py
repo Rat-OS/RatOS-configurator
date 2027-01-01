@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Maximum volumetric flow test for Klipper/RatOS: finds the flow at which the extruder skips its first step.
+
+Started by the MAX_FLOW_TEST macro. It detaches itself so that the macro can end, then drives the
+printer through Klipper's own socket.
+--check verifies Klipper, accelerometer and graph without moving or heating."""
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import traceback
+
+import numpy as np
+
+OUTPUT = os.path.expanduser("~/printer_data/config/max_flow_test")
+ACCELEROMETERS = ("adxl345", "lis2dw", "lis3dh", "mpu9250", "icm20948")
+SOCKETS = [os.path.expanduser("~/printer_data/comms/klippy.sock"), "/tmp/klippy_uds"]
+RADIUS = 40                  # mm
+SEGMENTS = 200               # per turn, 1.26 mm: with longer ones Klipper slows down at every corner
+TURN = 2 * math.pi * RADIUS
+ACCEL = 7500
+RISE = 1 / 38.6              # mm3/s gained for every mm3 printed
+RESERVE = 350                # mm3: at first the nozzle lives on plastic that is already molten, a skip in here reads high
+CEILING = 60                 # mm3/s, when END_FLOW is not given
+# shortcut: margins come from eight recordings on one toolhead (noise up to 3.4x the background, skips from 6.4x)
+OVER_NOISE = 3               # a skip is 3 times the noise learned in the first turns
+MIN_THRESHOLD = 4            # times the background, even on a very quiet machine
+MARGINS = (10, 15, 20)
+SUGGESTED = 15
+
+
+class Klipper:
+    """One connection to Klipper's API socket: messages are JSON ended by 0x03."""
+    def __init__(self):
+        path = next((p for p in SOCKETS if os.path.exists(p)), None)
+        if path is None:
+            raise RuntimeError("Klipper socket not found")
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(path)
+        self.buffer = b""
+        self.count = 0
+
+    def send(self, method, params):
+        self.count += 1
+        self.sock.sendall(json.dumps({"id": self.count, "method": method, "params": params}).encode() + b"\x03")
+        return self.count
+
+    def receive(self):
+        while b"\x03" not in self.buffer:
+            data = self.sock.recv(65536)
+            if not data:
+                raise ConnectionError("Klipper closed the connection")
+            self.buffer += data
+        message, self.buffer = self.buffer.split(b"\x03", 1)
+        return json.loads(message)
+
+    def call(self, method, **params):
+        number = self.send(method, params)
+        while True:
+            m = self.receive()
+            if m.get("id") == number:
+                if "error" in m:
+                    raise RuntimeError(m["error"].get("message", str(m["error"])))
+                return m["result"]
+
+    def gcode(self, script):
+        self.call("gcode/script", script=script)
+
+    def say(self, text, error=False):
+        self.gcode('RESPOND TYPE=%s MSG="%s"' % ("error" if error else "command", text.replace('"', "'")))
+
+
+class Recorder(threading.Thread):
+    """Records accelerometer, extruder moves and temperature, all on Klipper's print clock."""
+    def __init__(self, chip):
+        super().__init__(daemon=True)
+        kind, name = chip.split()[0], chip.split()[-1]
+        self.acc, self.moves, self.temp, self.error = [], {}, [], None
+        self.klipper = Klipper()
+        self.klipper.send("%s/dump_%s" % (kind, kind), {"sensor": name, "response_template": {"q": "acc"}})
+        self.klipper.send("motion_report/dump_trapq", {"name": "extruder", "response_template": {"q": "moves"}})
+        self.klipper.send("objects/subscribe", {"objects": {"extruder": ["temperature"]}, "response_template": {"q": "temp"}})
+
+    def run(self):
+        try:
+            while True:
+                m = self.klipper.receive()
+                p = m.get("params", {})
+                if "error" in m:
+                    raise RuntimeError(m["error"].get("message", str(m["error"])))
+                if m.get("q") == "acc":
+                    if p.get("overflows"):
+                        raise RuntimeError("accelerometer samples lost")
+                    if p["data"]:
+                        self.acc.append(np.array(p["data"], dtype=float))
+                elif m.get("q") == "moves":
+                    self.moves.update({d[0]: d[:4] for d in p["data"]})
+                elif m.get("q") == "temp" and self.acc:
+                    t = p["status"].get("extruder", {}).get("temperature")
+                    if t:
+                        self.temp.append((self.acc[-1][-1, 0], t))
+        except Exception as e:
+            self.error = str(e)
+
+    def data(self):
+        acc = np.concatenate(self.acc[:]) if self.acc else np.zeros((0, 4))
+        moves = np.array(sorted(list(self.moves.values()))).reshape(-1, 4)
+        if len(acc):
+            moves = moves[moves[:, 0] >= acc[0, 0]]      # older moves belong to the priming line
+        return acc, moves, np.array(self.temp[:]).reshape(-1, 2)
+
+
+class Test:
+    """Geometry and flow, scaled on the nozzle."""
+    def __init__(self, settings, start, end):
+        nozzle = settings["extruder"]["nozzle_diameter"]
+        self.filament = math.pi * settings["extruder"]["filament_diameter"] ** 2 / 4
+        self.height, self.base = 0.8 * nozzle, 0.5 * nozzle
+        self.section = 0.419 * (nozzle / 0.6) ** 2       # mm2, a line 1.75 nozzles wide
+        self.x = (settings["stepper_x"]["position_min"] + settings["stepper_x"]["position_max"]) / 2
+        self.y = (settings["stepper_y"]["position_min"] + settings["stepper_y"]["position_max"]) / 2
+        self.accel = min(ACCEL, settings["printer"]["max_accel"])
+        scv, s = settings["printer"]["square_corner_velocity"], math.cos(math.pi / SEGMENTS)
+        corner = math.sqrt(scv ** 2 * (math.sqrt(2) - 1) * s / (1 - s))
+        fastest = 0.9 * min(corner, settings["printer"]["max_velocity"]) * self.section
+        self.start, self.end = start, min(end or CEILING, fastest)
+        self.slow = min(30, 0.7 * start / self.section)  # base speed: always below the flow of the ramp
+
+    def point(self, n, radius=RADIUS):
+        a = 2 * math.pi * n / SEGMENTS
+        return "X%.3f Y%.3f" % (self.x + radius * math.cos(a), self.y + radius * math.sin(a))
+
+    def begin(self, extruder, bed):
+        r = RADIUS + 5
+        return ("START_PRINT EXTRUDER_TEMP=%d EXTRUDER_OTHER_LAYER_TEMP=%d BED_TEMP=%d CHAMBER_TEMP=0 TOTAL_LAYER_COUNT=1"
+                " X0=%.1f Y0=%.1f X1=%.1f Y1=%.1f" % (extruder, extruder, bed, self.x - r, self.y - r, self.x + r, self.y + r))
+
+    def foundation(self):
+        """Two flat turns, then one that climbs while the plastic grows with it: the ramp starts on a full layer."""
+        e, f = TURN / SEGMENTS * self.section / self.filament, self.slow * 60
+        lines = ["SET_VELOCITY_LIMIT ACCEL=%d" % self.accel, "G90", "M83",
+                 "G0 %s F12000" % self.point(0, RADIUS + 1), "G0 Z%.3f F600" % self.base]
+        for radius in (RADIUS + 1, RADIUS):
+            lines.append("G1 %s F%.0f" % (self.point(0, radius), f))
+            lines += ["G1 %s E%.5f F%.0f" % (self.point(n, radius), e * self.base / self.height, f) for n in range(1, SEGMENTS + 1)]
+        lines.append("M106 S255")
+        lines += ["G1 %s Z%.4f E%.5f F%.0f" % (self.point(n), self.base + self.height * n / SEGMENTS, e * n / SEGMENTS, f)
+                  for n in range(1, SEGMENTS + 1)]
+        return "\n".join(lines)
+
+    def ramp(self):
+        step = TURN / SEGMENTS
+        n, flow = 0, self.start
+        while flow < self.end:
+            n += 1
+            yield "G1 %s Z%.4f E%.5f F%.0f" % (self.point(n), self.base + self.height * (1 + n / SEGMENTS),
+                                               step * self.section / self.filament, flow / self.section * 60)
+            flow = self.start + n * step * self.section * RISE
+
+
+def turns(moves, lowest, filament, volume):
+    """Start and duration of every turn of the ramp: moves joined together, always above the lowest flow."""
+    found, done = [], 0
+    for t, duration, v, a in moves:
+        if min(v, v + a * duration) * filament < lowest:
+            continue
+        if found and abs(sum(found[-1]) - t) < 0.002 and done < volume:
+            found[-1][1] = t + duration - found[-1][0]
+        else:
+            found.append([t, duration])
+            done = 0
+        done += (v + a * duration / 2) * duration * filament
+    return [x for x in found if x[1] > 0.3]
+
+
+def analyse(acc, moves, start, filament, volume):
+    """Learned threshold, skips as (time, flow), and for every turn its times and vibration (times the background)."""
+    def flow(t):
+        return moves[np.searchsorted(moves[:, 0], t, side="right") - 1, 2] * filament
+    rows, volumes, printed = [], [], 0
+    if len(acc) < 2000 or not len(moves):
+        return MIN_THRESHOLD, [], []
+    window = max(4, round(0.004 * (len(acc) - 1) / (acc[-1, 0] - acc[0, 0])))      # samples in 4 ms
+    for t, duration in turns(moves, start * 0.95, filament, volume):
+        s = acc[(acc[:, 0] >= t) & (acc[:, 0] < t + duration)]
+        if len(s) < 40 * window:
+            continue
+        # all three axes, relative to the background: neither strength nor orientation of the sensor matter
+        d = np.diff(s[:, 1:4], axis=0)
+        v = np.sqrt((d[:len(d) // window * window].reshape(-1, window, 3) ** 2).mean(axis=(1, 2)))
+        v /= np.median(v)
+        times = s[:len(v) * window:window, 0]
+        volumes.append(printed + np.cumsum(flow(times)) * 0.004)
+        printed = volumes[-1][-1]
+        rows.append((times, v))
+    if not rows:
+        return MIN_THRESHOLD, [], []
+    # the 95th percentile ignores skips that happen while learning
+    learning = np.concatenate([v for _, v in rows])[np.concatenate(volumes) < RESERVE]
+    threshold = max(MIN_THRESHOLD, OVER_NOISE * np.percentile(learning, 95))
+    skips = []
+    for times, v in rows:
+        high = np.flatnonzero(v > threshold)
+        skips += [(times[i], float(flow(times[i]))) for i in high[np.diff(high, prepend=-99) > 7]]
+    return threshold, skips, rows
+
+
+def graph(path, moves, temp, threshold, skips, rows, filament, name, target):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    ink, muted, blue, accent = "#0b0b0b", "#52514e", "#2a78d6", "#eb6834"
+    t0, last = rows[0][0][0], rows[-1][0][-1]
+    top = max(2.5 * threshold, 1.1 * max(v.max() for _, v in rows))
+    fig, (ax, low) = plt.subplots(2, 1, figsize=(17, 9), sharex=True, facecolor="#fcfcfb",
+                                  gridspec_kw={"height_ratios": [4, 1], "hspace": 0.1})
+    times = np.concatenate([t for t, _ in rows])
+    flows = np.floor(moves[np.searchsorted(moves[:, 0], times, side="right") - 1, 2] * filament + 1e-6)
+    for f in np.unique(flows):
+        a, b = times[flows == f][[0, -1]] - t0
+        ax.axvspan(a, b, color="#cde2fb" if f % 2 else "#eaf3fe", lw=0, zorder=0)
+        if b - a > (last - t0) / 60:
+            ax.text((a + b) / 2, top * 1.2, "%d" % f, ha="center", va="center", weight="bold", color=ink)
+    ax.text(0, top * 1.27, "flow, mm³/s", fontsize=9, color=muted, va="center")
+    for t, v in rows:
+        ax.plot(t - t0, v, color=blue, lw=0.9, zorder=3)
+    ax.axhline(threshold, color=muted, lw=1, ls=(0, (5, 4)), zorder=2)
+    ax.text((last - t0) * 0.005, threshold + top * 0.02, "learned threshold %.1f" % threshold, fontsize=10, color=muted)
+    if skips:
+        t, f = skips[0][0] - t0, skips[0][1]
+        for a in (ax, low):
+            a.axvline(t, color=accent, lw=2, zorder=1)
+        ax.plot([s[0] - t0 for s in skips], [top * 1.1] * len(skips), ls="", marker="v", ms=8, color=ink, zorder=5)
+        box = "First skip: %.1f mm³/s\n\n" % f + "\n".join(
+            "%d%% margin: %.1f mm³/s%s" % (m, f * (1 - m / 100), "  (suggested)" if m == SUGGESTED else "") for m in MARGINS)
+        ax.text(t - (last - t0) * 0.012, top * 0.97, box, ha="right", va="top", fontsize=13, weight="bold", color=ink, zorder=6,
+                bbox={"facecolor": "#fcfcfb", "edgecolor": accent, "lw": 2, "boxstyle": "round,pad=0.6"})
+    else:
+        ax.text((last - t0) / 2, top * 0.8, "No skip detected", ha="center", fontsize=15, weight="bold", color=ink)
+    ax.set(ylim=(0, top * 1.32), xlim=(0, last - t0), ylabel="vibration (times the background)")
+    ax.set_title("Max flow test" + (" - " + name if name else ""), loc="left", fontsize=16, weight="bold", color=ink)
+    if len(temp):
+        k = (temp[:, 0] >= t0) & (temp[:, 0] <= last)
+        low.plot(temp[k, 0] - t0, temp[k, 1], color=blue, lw=2)
+        if k.any():
+            low.set_ylim(min(temp[k, 1].min(), target) - 2, max(temp[k, 1].max(), target) + 2)
+    low.axhline(target, color=muted, lw=1, ls=(0, (5, 4)))
+    low.text((last - t0) * 0.005, target, "target %d °C" % target, fontsize=10, color=muted, va="bottom")
+    low.set(xlabel="seconds since the start of the ramp", ylabel="extruder, °C")
+    for a in (ax, low):
+        a.set_facecolor("#fcfcfb")
+        a.grid(axis="y", color="#e1e0d9", lw=0.8)
+        a.tick_params(length=0, colors=muted)
+        for side in ("top", "right", "left"):
+            a.spines[side].set_visible(False)
+    fig.savefig(path, dpi=100, bbox_inches="tight")
+
+
+def report(skips, start):
+    """Console lines with the result."""
+    if not skips:
+        return ["No skip detected: the extruder never lost a step in the tested range."]
+    first = skips[0][1]
+    lines = ["First skip detected at %.1f mm³/s" % first,
+             "Suggested max volumetric speed: %.1f mm³/s (%d%% margin)" % (first * (1 - SUGGESTED / 100), SUGGESTED),
+             " | ".join("%d%%: %.1f" % (m, first * (1 - m / 100)) for m in MARGINS) + " mm³/s"]
+    if first - start < RESERVE * RISE:
+        lines.append("WARNING: the skip came close to START_FLOW, so the value may read high. Repeat with a lower START_FLOW.")
+    return lines
+
+
+def run(args):
+    k = Klipper()
+    try:
+        settings = k.call("objects/query", objects={"configfile": ["settings"], "print_stats": ["state"]})["status"]
+        if settings["print_stats"]["state"] in ("printing", "paused"):
+            raise RuntimeError("a print is running")
+        settings = settings["configfile"]["settings"]
+        tester = settings.get("resonance_tester", {})
+        chip = tester.get("accel_chip") or tester.get("accel_chip_x")
+        if not chip or chip.split()[0] not in ACCELEROMETERS:
+            raise RuntimeError("no supported accelerometer in [resonance_tester]")
+        os.makedirs(OUTPUT, exist_ok=True)
+        test = Test(settings, args.start, args.end)
+        if test.end - test.start < 2:
+            raise RuntimeError("END_FLOW must be above START_FLOW (limit for this printer: %.0f mm³/s)" % test.end)
+        # a loose sensor cable must show up before heating
+        recorder = Recorder(chip)
+        recorder.start()
+        time.sleep(1.5)
+        if recorder.error or not recorder.acc:
+            raise RuntimeError("accelerometer not working: %s" % (recorder.error or "no data"))
+        recorder.klipper.sock.close()
+        if args.check:
+            check(k, test, recorder)
+            return
+        k.say("Max flow test: %d °C, from %.0f mm³/s up. Keep the bed empty." % (args.extruder, test.start))
+        started = False
+        try:
+            k.gcode(test.begin(args.extruder, args.bed))
+            started = True
+            recorder = Recorder(chip)
+            recorder.start()
+            time.sleep(1)
+            k.gcode(test.foundation())
+            moves = list(test.ramp())
+            volume = TURN * test.section
+            for n in range(0, len(moves), 24):           # 30 mm at a time, Klipper buffers about one second
+                k.gcode("\n".join(moves[n:n + 24]))
+                if recorder.error:
+                    raise RuntimeError("accelerometer lost during the test: %s" % recorder.error)
+                acc, done, _ = recorder.data()
+                if analyse(acc, done, test.start, test.filament, volume)[1]:
+                    break
+            k.gcode("G1 E-0.5 F1800\nG91\nG0 Z5 F600\nG90\nM400")
+            time.sleep(1)
+        finally:
+            p = settings["printer"]
+            k.gcode("SET_VELOCITY_LIMIT VELOCITY=%s ACCEL=%s" % (p["max_velocity"], p["max_accel"]))
+            k.gcode("END_PRINT" if started else "TURN_OFF_HEATERS\nM107")
+        acc, moves, temp = recorder.data()
+        recorder.klipper.sock.close()
+        threshold, skips, rows = analyse(acc, moves, test.start, test.filament, volume)
+        for line in report(skips, test.start):
+            k.say(line)
+        label = re.sub(r"[^A-Za-z0-9]+", "_", args.filament).strip("_")
+        file = "max_flow_%s%dC_%s.png" % (label + "_" if label else "", args.extruder, time.strftime("%Y-%m-%d-%H%M%S"))
+        graph(os.path.join(OUTPUT, file), moves, temp, threshold, skips, rows, test.filament, args.filament, args.extruder)
+        k.say("Graph: <a href='/server/files/config/max_flow_test/%s' target='_blank'>%s</a>" % (file, file))
+    except Exception as e:
+        traceback.print_exc()
+        k.say("Max flow test failed: %s" % e, error=True)
+        raise SystemExit(1)
+
+
+def check(k, test, recorder):
+    acc = recorder.data()[0]
+    rate = (len(acc) - 1) / (acc[-1, 0] - acc[0, 0])
+    t = np.arange(0, 20, 1 / 3200)
+    fake = np.c_[t, np.random.default_rng(0).normal(0, 200, (len(t), 3))]
+    fake[48000:48020, 1] += [9000, -9000] * 10
+    moves = np.array([[i * 0.1, 0.1, (18 + i * 0.1) / test.filament, 0] for i in range(200)])
+    begin = time.time()
+    threshold, skips, rows = analyse(fake, moves, 18, test.filament, 105)
+    spent = time.time() - begin
+    path = os.path.join(OUTPUT, "check.png")
+    graph(path, moves, np.array([[x, 245.0] for x in range(20)]), threshold, skips, rows, test.filament, "self check", 245)
+    os.remove(path)
+    ok = len(skips) == 1 and abs(skips[0][1] - 33) < 0.2
+    k.say("Max flow test check: %s. Accelerometer %.0f Hz, analysis %.2f s, %d ramp moves, up to %.0f mm³/s, center X%.0f Y%.0f"
+          % ("OK" if ok else "FAILED", rate, spent, len(list(test.ramp())), test.end, test.x, test.y), error=not ok)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--extruder", type=int, default=245)
+    p.add_argument("--bed", type=int, default=70)
+    p.add_argument("--start", type=float, default=18)
+    p.add_argument("--end", type=float, default=0)
+    p.add_argument("--filament", default="")
+    p.add_argument("--check", action="store_true")
+    args = p.parse_args()
+    args.filament = re.sub(r"[<>;#]", "", args.filament).strip()
+    if not (170 <= args.extruder <= 320 and 0 <= args.bed <= 120 and 3 <= args.start <= 50 and (args.end == 0 or args.end > args.start)):
+        raise SystemExit("MAX_FLOW_TEST: parameters out of range")
+    lock = open("/tmp/max_flow_test.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("MAX_FLOW_TEST: already running")
+    # the macro holds Klipper's command queue until this process ends: the child goes on alone
+    sys.stdout.flush()
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    log = os.open("/tmp/max_flow_test.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    os.dup2(log, 1)
+    os.dup2(log, 2)
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
