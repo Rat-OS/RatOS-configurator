@@ -33,7 +33,8 @@ CEILING = 60                 # mm3/s, when END_FLOW is not given
 OVER_NOISE = 3               # a skip is 3 times the noise learned in the first turns
 MIN_THRESHOLD = 4            # times the background, even on a very quiet machine
 SETTLE_TURNS = (2, 4)        # least and most turns at START_FLOW while the heater catches up with fan and plastic
-SETTLED = 0.5                # degrees from the target, for four readings in a row (about 3 s)
+SETTLED = 0.5                # degrees from the target
+SETTLE_TIME = 3              # s spent within SETTLED before the ramp starts, whatever the nozzle and the flow
 LONGEST_GAP = 0.1            # s without samples in the ramp, 8 ms is normal: more could hide a skip
 MARGINS = (10, 15, 20)
 SUGGESTED = 15
@@ -188,18 +189,22 @@ class Test:
 
 def settle(k, test, target):
     """Turns at constant flow until the temperature is back on target. Returns the segments printed."""
-    n, readings = 0, []
+    n, since = 0, None
     while n < SETTLE_TURNS[1] * SEGMENTS:
         if k.printing():
             raise RuntimeError("a print was started during the test")
         # just below START_FLOW, so that the analysis leaves these turns out
         k.gcode("\n".join(test.spiral(n + i, 0.93 * test.start) for i in range(1, 26)))
         n += 25
-        readings.append(k.call("objects/query", objects={"extruder": ["temperature"]})["status"]["extruder"]["temperature"])
-        if n >= SETTLE_TURNS[0] * SEGMENTS and all(abs(t - target) <= SETTLED for t in readings[-4:]):
+        now, temperature = time.monotonic(), k.call("objects/query", objects={"extruder": ["temperature"]})["status"]["extruder"]["temperature"]
+        if abs(temperature - target) > SETTLED:
+            since = None
+        elif since is None:
+            since = now
+        if n >= SETTLE_TURNS[0] * SEGMENTS and since is not None and now - since >= SETTLE_TIME:
             break
     else:
-        k.say("WARNING: the extruder is at %.1f °C instead of %d, the result may be off. Consider a PID calibration at this temperature." % (readings[-1], target))
+        k.say("WARNING: the extruder did not settle at %d °C (now %.1f), the result may be off. Consider a PID calibration at this temperature." % (target, temperature))
     return n
 
 
