@@ -34,6 +34,7 @@ OVER_NOISE = 3               # a skip is 3 times the noise learned in the first 
 MIN_THRESHOLD = 4            # times the background, even on a very quiet machine
 SETTLE_TURNS = (2, 4)        # least and most turns at START_FLOW while the heater catches up with fan and plastic
 SETTLED = 0.5                # degrees from the target, for four readings in a row (about 3 s)
+LONGEST_GAP = 0.1            # s without samples in the ramp, 8 ms is normal: more could hide a skip
 MARGINS = (10, 15, 20)
 SUGGESTED = 15
 
@@ -96,6 +97,12 @@ class Recorder(threading.Thread):
             self.klipper.send("%s/dump_%s" % (kind, kind), {"sensor": name, "response_template": {"q": "acc"}})
         self.klipper.send("motion_report/dump_trapq", {"name": "extruder", "response_template": {"q": "moves"}})
         self.klipper.send("objects/subscribe", {"objects": {"extruder": ["temperature"]}, "response_template": {"q": "temp"}})
+
+    def begin(self):
+        self.start()
+        time.sleep(1.5)
+        if self.error or not self.acc:
+            raise RuntimeError("accelerometer not working: %s" % (self.error or "no data"))
 
     def run(self):
         try:
@@ -243,6 +250,20 @@ def analyse(acc, moves, start, filament, volume):
     return threshold, skips, rows
 
 
+def complete(rows, ramp):
+    """True if every turn of the ramp was analysed from start to end."""
+    if not rows:
+        return False
+    seen = np.concatenate([times for times, _ in rows])
+    return all(np.diff(seen[(seen >= t) & (seen <= t + duration)], prepend=t, append=t + duration).max() < LONGEST_GAP
+               for t, duration in ramp)
+
+
+def merge(stopped, skips):
+    """The median of the last turn changes with later samples: what stopped the ramp stays, even if no longer found."""
+    return [s for s in stopped if not skips or s[0] < skips[0][0]] + skips
+
+
 def graph(path, moves, temp, threshold, skips, rows, filament, name, target):
     import matplotlib
     matplotlib.use("Agg")
@@ -334,10 +355,7 @@ def run(args):
             raise RuntimeError("END_FLOW must be above START_FLOW (limit for this printer: %.0f mm³/s)" % test.end)
         # a loose sensor cable must show up before heating
         recorder = Recorder(chip)
-        recorder.start()
-        time.sleep(1.5)
-        if recorder.error or not recorder.acc:
-            raise RuntimeError("accelerometer not working: %s" % (recorder.error or "no data"))
+        recorder.begin()
         recorder.klipper.sock.close()
         if args.check:
             check(k, test, recorder)
@@ -349,8 +367,7 @@ def run(args):
             k.gcode(test.begin(args.extruder, args.bed))
             started = True
             recorder = Recorder(chip)
-            recorder.start()
-            time.sleep(1)
+            recorder.begin()
             if k.printing():
                 raise RuntimeError("a print was started during the test")
             k.gcode(test.foundation())
@@ -363,18 +380,25 @@ def run(args):
                 if recorder.error:
                     raise RuntimeError("accelerometer lost during the test: %s" % recorder.error)
                 acc, done, _ = recorder.data()
-                if analyse(acc, done, test.start, test.filament, volume)[1]:
+                stopped = analyse(acc, done, test.start, test.filament, volume)[1]
+                if stopped:
                     break
             k.gcode("G1 E-0.5 F1800\nG91\nG0 Z5 F600\nG90\nM400")
             time.sleep(1)
+            # before END_PRINT: what happens to the accelerometer from here on does not matter
+            if recorder.error:
+                raise RuntimeError("accelerometer lost during the test: %s" % recorder.error)
+            acc, moves, temp = recorder.data()
+            recorder.klipper.sock.close()
         finally:
             if not k.printing():                         # never end a print that is not ours
                 p = settings["printer"]
                 k.gcode("SET_VELOCITY_LIMIT VELOCITY=%s ACCEL=%s" % (p["max_velocity"], p["max_accel"]))
                 k.gcode("END_PRINT" if started else "TURN_OFF_HEATERS\nM107")
-        acc, moves, temp = recorder.data()
-        recorder.klipper.sock.close()
         threshold, skips, rows = analyse(acc, moves, test.start, test.filament, volume)
+        if not complete(rows, turns(moves, test.start * 0.95, test.filament, volume)):
+            raise RuntimeError("accelerometer data missing during the ramp, no result")
+        skips = merge(stopped, skips)
         for line in report(skips, test.start):
             k.say(line)
         label = re.sub(r"[^A-Za-z0-9]+", "_", args.filament).strip("_")
