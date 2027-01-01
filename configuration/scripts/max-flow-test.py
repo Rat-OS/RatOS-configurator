@@ -19,7 +19,8 @@ import traceback
 import numpy as np
 
 OUTPUT = os.path.expanduser("~/printer_data/config/max_flow_test")
-ACCELEROMETERS = ("adxl345", "lis2dw", "lis3dh", "mpu9250", "icm20948")
+ACCELEROMETERS = ("adxl345", "lis2dw", "lis3dh", "mpu9250", "icm20948", "beacon")
+LOG = os.path.expanduser("~/printer_data/logs/max_flow_test.log")
 SOCKETS = [os.path.expanduser("~/printer_data/comms/klippy.sock"), "/tmp/klippy_uds"]
 RADIUS = 40                  # mm
 SEGMENTS = 200               # per turn, 1.26 mm: with longer ones Klipper slows down at every corner
@@ -72,6 +73,10 @@ class Klipper:
     def gcode(self, script):
         self.call("gcode/script", script=script)
 
+    def printing(self):
+        status = self.call("objects/query", objects={"print_stats": ["state"]})["status"]
+        return status["print_stats"]["state"] in ("printing", "paused")
+
     def say(self, text, error=False):
         self.gcode('RESPOND TYPE=%s MSG="%s"' % ("error" if error else "command", text.replace('"', "'")))
 
@@ -83,7 +88,10 @@ class Recorder(threading.Thread):
         kind, name = chip.split()[0], chip.split()[-1]
         self.acc, self.moves, self.temp, self.error = [], {}, [], None
         self.klipper = Klipper()
-        self.klipper.send("%s/dump_%s" % (kind, kind), {"sensor": name, "response_template": {"q": "acc"}})
+        if kind == "beacon":
+            self.klipper.send("beacon/dump_accel", {"sensor": "" if name == "beacon" else name, "response_template": {"q": "acc"}})
+        else:
+            self.klipper.send("%s/dump_%s" % (kind, kind), {"sensor": name, "response_template": {"q": "acc"}})
         self.klipper.send("motion_report/dump_trapq", {"name": "extruder", "response_template": {"q": "moves"}})
         self.klipper.send("objects/subscribe", {"objects": {"extruder": ["temperature"]}, "response_template": {"q": "temp"}})
 
@@ -95,6 +103,8 @@ class Recorder(threading.Thread):
                 if "error" in m:
                     raise RuntimeError(m["error"].get("message", str(m["error"])))
                 if m.get("q") == "acc":
+                    if isinstance(p, list):              # Beacon sends bare samples, None for the unreadable ones
+                        p = {"data": [x for x in p if x]}
                     if p.get("overflows"):
                         raise RuntimeError("accelerometer samples lost")
                     if p["data"]:
@@ -144,7 +154,7 @@ class Test:
     def foundation(self):
         """Two flat turns, then one that climbs while the plastic grows with it: the ramp starts on a full layer."""
         e, f = TURN / SEGMENTS * self.section / self.filament, self.slow * 60
-        lines = ["SET_VELOCITY_LIMIT ACCEL=%d" % self.accel, "G90", "M83",
+        lines = ["SET_VELOCITY_LIMIT ACCEL=%d" % self.accel, "M220 S100", "M221 S100", "G90", "M83",
                  "G0 %s F12000" % self.point(0, RADIUS + 1), "G0 Z%.3f F600" % self.base]
         for radius in (RADIUS + 1, RADIUS):
             lines.append("G1 %s F%.0f" % (self.point(0, radius), f))
@@ -278,10 +288,9 @@ def report(skips, start):
 def run(args):
     k = Klipper()
     try:
-        settings = k.call("objects/query", objects={"configfile": ["settings"], "print_stats": ["state"]})["status"]
-        if settings["print_stats"]["state"] in ("printing", "paused"):
+        settings = k.call("objects/query", objects={"configfile": ["settings"]})["status"]["configfile"]["settings"]
+        if k.printing():
             raise RuntimeError("a print is running")
-        settings = settings["configfile"]["settings"]
         tester = settings.get("resonance_tester", {})
         chip = tester.get("accel_chip") or tester.get("accel_chip_x")
         if not chip or chip.split()[0] not in ACCELEROMETERS:
@@ -308,10 +317,14 @@ def run(args):
             recorder = Recorder(chip)
             recorder.start()
             time.sleep(1)
+            if k.printing():
+                raise RuntimeError("a print was started during the test")
             k.gcode(test.foundation())
             moves = list(test.ramp())
             volume = TURN * test.section
             for n in range(0, len(moves), 24):           # 30 mm at a time, Klipper buffers about one second
+                if k.printing():
+                    raise RuntimeError("a print was started during the test")
                 k.gcode("\n".join(moves[n:n + 24]))
                 if recorder.error:
                     raise RuntimeError("accelerometer lost during the test: %s" % recorder.error)
@@ -321,9 +334,10 @@ def run(args):
             k.gcode("G1 E-0.5 F1800\nG91\nG0 Z5 F600\nG90\nM400")
             time.sleep(1)
         finally:
-            p = settings["printer"]
-            k.gcode("SET_VELOCITY_LIMIT VELOCITY=%s ACCEL=%s" % (p["max_velocity"], p["max_accel"]))
-            k.gcode("END_PRINT" if started else "TURN_OFF_HEATERS\nM107")
+            if not k.printing():                         # never end a print that is not ours
+                p = settings["printer"]
+                k.gcode("SET_VELOCITY_LIMIT VELOCITY=%s ACCEL=%s" % (p["max_velocity"], p["max_accel"]))
+                k.gcode("END_PRINT" if started else "TURN_OFF_HEATERS\nM107")
         acc, moves, temp = recorder.data()
         recorder.klipper.sock.close()
         threshold, skips, rows = analyse(acc, moves, test.start, test.filament, volume)
@@ -332,7 +346,8 @@ def run(args):
         label = re.sub(r"[^A-Za-z0-9]+", "_", args.filament).strip("_")
         file = "max_flow_%s%dC_%s.png" % (label + "_" if label else "", args.extruder, time.strftime("%Y-%m-%d-%H%M%S"))
         graph(os.path.join(OUTPUT, file), moves, temp, threshold, skips, rows, test.filament, args.filament, args.extruder)
-        k.say("Graph: <a href='/server/files/config/max_flow_test/%s' target='_blank'>%s</a>" % (file, file))
+        url = "../server/files/config/max_flow_test/" + file
+        k.say("%s<br><a href='%s' target='_blank'><img src='%s' width='100%%'></a>" % (file, url, url))
     except Exception as e:
         traceback.print_exc()
         k.say("Max flow test failed: %s" % e, error=True)
@@ -369,9 +384,9 @@ def main():
     args.filament = re.sub(r"[<>;#]", "", args.filament).strip()
     if not (170 <= args.extruder <= 320 and 0 <= args.bed <= 120 and 3 <= args.start <= 50 and (args.end == 0 or args.end > args.start)):
         raise SystemExit("MAX_FLOW_TEST: parameters out of range")
-    lock = open("/tmp/max_flow_test.lock", "w")
+    log = os.open(LOG, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit("MAX_FLOW_TEST: already running")
     # the macro holds Klipper's command queue until this process ends: the child goes on alone
@@ -379,7 +394,7 @@ def main():
     if os.fork():
         os._exit(0)
     os.setsid()
-    log = os.open("/tmp/max_flow_test.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    os.ftruncate(log, 0)
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     os.dup2(log, 1)
     os.dup2(log, 2)
