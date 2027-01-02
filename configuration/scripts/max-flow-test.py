@@ -138,8 +138,7 @@ class Recorder(threading.Thread):
 
 class Test:
     """Geometry and flow, scaled on the nozzle."""
-    def __init__(self, settings, start, end):
-        nozzle = settings["extruder"]["nozzle_diameter"]
+    def __init__(self, settings, nozzle, start, end):
         self.filament = math.pi * settings["extruder"]["filament_diameter"] ** 2 / 4
         self.height, self.base = 0.8 * nozzle, 0.5 * nozzle
         self.section = 0.419 * (nozzle / 0.6) ** 2       # mm2, a line 1.75 nozzles wide
@@ -355,7 +354,7 @@ def run(args):
         if not chip or chip.split()[0] not in ACCELEROMETERS:
             raise RuntimeError("no supported accelerometer in [resonance_tester]")
         os.makedirs(OUTPUT, exist_ok=True)
-        test = Test(settings, args.start, args.end)
+        test = Test(settings, args.nozzle, args.start, args.end)
         if test.end - test.start < 2:
             raise RuntimeError("END_FLOW must be above START_FLOW (limit for this printer: %.0f mm³/s)" % test.end)
         # a loose sensor cable must show up before heating
@@ -365,6 +364,9 @@ def run(args):
         if args.check:
             check(k, test, recorder)
             return
+        configured = settings["extruder"]["nozzle_diameter"]
+        if abs(configured - args.nozzle) > 0.001:
+            k.say("WARNING: NOZZLE=%g but the printer configuration says %g. The test uses %g: if that is the nozzle you mounted, update the configuration too." % (args.nozzle, configured, args.nozzle))
         k.say("Max flow test: %d °C, from %.0f mm³/s up. Keep the bed empty." % (args.extruder, test.start))
         k.say("Avoid any other vibration: do not touch the printer and make sure the spool turns freely, a bump can be read as a skip.")
         started = False
@@ -437,6 +439,7 @@ def check(k, test, recorder):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--nozzle", type=float, required=True)
     p.add_argument("--extruder", type=int, default=245)
     p.add_argument("--bed", type=int, default=70)
     p.add_argument("--start", type=float, default=18)
@@ -445,7 +448,7 @@ def main():
     p.add_argument("--check", action="store_true")
     args = p.parse_args()
     args.filament = re.sub(r"[<>;#]", "", args.filament).strip()
-    if not (170 <= args.extruder <= 320 and 0 <= args.bed <= 120 and 3 <= args.start <= 50 and (args.end == 0 or args.end > args.start)):
+    if not (0.2 <= args.nozzle <= 1.2 and 170 <= args.extruder <= 320 and 0 <= args.bed <= 120 and 3 <= args.start <= 50 and (args.end == 0 or args.end > args.start)):
         raise SystemExit("MAX_FLOW_TEST: parameters out of range")
     log = os.open(LOG, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
