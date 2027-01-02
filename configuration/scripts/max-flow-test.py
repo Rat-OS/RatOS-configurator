@@ -370,6 +370,8 @@ def run(args):
         k.say("Max flow test: %d °C, from %.0f mm³/s up. Keep the bed empty." % (args.extruder, test.start))
         k.say("Avoid any other vibration: do not touch the printer and make sure the spool turns freely, a bump can be read as a skip.")
         started = False
+        if k.printing():                                 # again: the checks above took a while
+            raise RuntimeError("a print is running")
         try:
             k.gcode(test.begin(args.extruder, args.bed))
             started = True
@@ -400,8 +402,10 @@ def run(args):
         finally:
             if not k.printing():                         # never end a print that is not ours
                 p = settings["printer"]
+                k.gcode("TURN_OFF_HEATERS\nM107")        # first, in case END_PRINT fails
                 k.gcode("SET_VELOCITY_LIMIT VELOCITY=%s ACCEL=%s" % (p["max_velocity"], p["max_accel"]))
-                k.gcode("END_PRINT" if started else "TURN_OFF_HEATERS\nM107")
+                if started:
+                    k.gcode("END_PRINT")
         threshold, skips, rows = analyse(acc, moves, test.start, test.filament, volume)
         if not complete(rows, turns(moves, test.start * 0.95, test.filament, volume)):
             raise RuntimeError("accelerometer data missing during the ramp, no result")
